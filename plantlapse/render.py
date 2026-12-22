@@ -8,6 +8,14 @@ import tempfile
 from pathlib import Path
 
 
+MAX_FRAMES = 3000  # about two minutes of clip, and under a minute to make
+
+
+def thin(frames: list[Path]) -> list[Path]:
+    """Every second (third, …) picture of a history too long to render while someone waits for it."""
+    return frames[::-(-len(frames) // MAX_FRAMES)] if frames else frames
+
+
 def render(frames: list[Path], out_dir: Path, fps: int = 24, size: int = 1080,
            deflicker: bool = True, label: str = "") -> Path:
     if not frames:
@@ -33,8 +41,8 @@ def render(frames: list[Path], out_dir: Path, fps: int = 24, size: int = 1080,
     try:
         subprocess.run(
             ["nice", "-n", "10", "ffmpeg", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
-             "-i", list_path, "-vf", ",".join(vf), "-r", str(max(fps, 24)), "-c:v", "libx264", "-preset", "medium",
-             "-crf", "18", "-threads", "2", "-movflags", "+faststart", str(tmp)],
+             "-i", list_path, "-vf", ",".join(vf), "-r", str(max(fps, 24)), "-c:v", "libx264", "-preset", "veryfast",
+             "-crf", "20", "-threads", "4", "-movflags", "+faststart", str(tmp)],
             check=True, capture_output=True, timeout=900)
         os.replace(tmp, out)
     finally:

@@ -94,3 +94,10 @@ def test_redact_strips_token_like_query_values():
     from plantlapse.api import redact
     out = redact("GET http://cam/x/ch0.jpg?token=s3cr3tT0k&w=1 failed; http://h/a?api_key=K9&password=p@ss")
     assert "s3cr3tT0k" not in out and "K9" not in out and "p@ss" not in out and "&w=1" in out
+
+
+def test_a_very_long_history_is_thinned_evenly_and_a_shorter_one_is_not():
+    from plantlapse.render import MAX_FRAMES, thin
+    assert thin([]) == [] and thin(list(range(MAX_FRAMES))) == list(range(MAX_FRAMES))
+    assert thin(list(range(MAX_FRAMES + 1))) == list(range(0, MAX_FRAMES + 1, 2))
+    assert len(thin(list(range(MAX_FRAMES * 5 + 7)))) <= MAX_FRAMES

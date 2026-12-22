@@ -22,7 +22,7 @@ from pydantic import BaseModel
 
 from . import config as config_mod
 from . import db as dbm
-from .render import render
+from .render import render, thin
 from .storage import crop_path, parse_stamp, raw_path, stamp
 
 cfg = config_mod.load()
@@ -300,6 +300,7 @@ def timelapse(pid: str, range: str = "week", daylight: bool = True, fps: int | N
             files.append(_frame_file(r["id"], f["ts"]))
         except HTTPException:
             continue
+    files = thin(files)
     if len(files) < 2:
         raise HTTPException(409, "not enough frames yet for a timelapse")
     if fps is None:
