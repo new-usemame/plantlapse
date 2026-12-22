@@ -506,14 +506,17 @@ def cmd_recut(cfg: config_mod.Config, pid: str, since: str, workers: int = 4) ->
     if box is None:
         raise SystemExit("no frame shows a pinned view; nothing changed in the database")
     models = Models(cfg.torch_threads)
-    c.execute("BEGIN")
+    seen = [t for t in days if found[t][0] is not None]
+    looks = []
+    for ts in seen[::40][-30:]:
+        with Image.open(raw_path(cfg.data_dir, cfg.camera, parse_stamp(ts))) as img:
+            looks += models.embed(img.convert("RGB"), [_within(found[ts][0], img.size)])
+    c.execute("BEGIN IMMEDIATE")  # everything slow is done: a live capture may be waiting for the database
     c.executemany("INSERT OR REPLACE INTO frames(plant_id, ts, located, mode, box, crop) VALUES (?,?,?,?,?,?)", new)
     c.execute("DELETE FROM protos WHERE plant_id=? AND ts>=?", (pid, since))
     pl = next(p for p in load_plants(c) if p.id == pid)
-    seen = [t for t in days if found[t][0] is not None]
-    for ts in seen[::40][-30:]:
-        with Image.open(raw_path(cfg.data_dir, cfg.camera, parse_stamp(ts))) as img:
-            remember(pl, models.embed(img.convert("RGB"), [_within(found[ts][0], img.size)])[0], Params())
+    for v in looks:
+        remember(pl, v, Params())
     hold(pl, box)
     save_plant(c, pl, seen[-1], True)
     c.execute("COMMIT")
