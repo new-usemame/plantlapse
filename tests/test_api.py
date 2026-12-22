@@ -41,8 +41,35 @@ def test_plant_thumbnail_is_the_newest_located_daylight_frame(tmp_path, monkeypa
         c.execute("INSERT INTO frames(plant_id, ts, located, mode, crop) VALUES ('p1', ?, ?, ?, '[0,0,1,1]')",
                   (ts, located, mode))
     j = TestClient(api.app).get("/plants", headers={"Authorization": "Bearer t0ken"}).json()[0]
-    assert j["thumbnail"] == "/plants/p1/frames/20261012T140000Z.jpg"
+    assert j["thumbnail"].split("?")[0] == "/plants/p1/frames/20261012T140000Z.jpg"
     assert j["thumbnail_frame"]["ts"] == "2026-10-12T14:00:00Z" and j["thumbnail_frame"]["located"] is True
+
+
+def test_a_picture_that_is_cut_anew_gets_a_new_address(tmp_path, monkeypatch):
+    """Clients keep a picture for a year: after a re-cut the old address would go on showing the old picture."""
+    from fastapi.testclient import TestClient
+    api = make_app(tmp_path, monkeypatch)
+    from plantlapse import db as dbm
+    from plantlapse.storage import crop_path, parse_stamp
+    c = dbm.connect(api.cfg.db_path)
+    c.execute("INSERT INTO plants(id, name, created_ts) VALUES ('p1', 'Plant 1', '20261012T130000Z')")
+    for ts in ("20261012T140000Z", "20261012T141500Z"):
+        c.execute("INSERT INTO frames(plant_id, ts, located, mode, crop) VALUES ('p1', ?, 1, 'day', '[0,0,9,9]')", (ts,))
+        f = crop_path(api.cfg.data_dir, "p1", parse_stamp(ts))
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"jpeg")
+    web = TestClient(api.app, headers={"Authorization": "Bearer t0ken"})
+
+    def addresses():
+        return [f["url"] for f in web.get("/plants/p1/frames").json()] + [web.get("/plants").json()[0]["thumbnail"]]
+
+    before = addresses()
+    assert before == addresses() and before[0] == before[2]  # the same picture keeps its address
+    assert all(web.get(u).content == b"jpeg" for u in before)
+    c.execute("UPDATE frames SET crop='[5,5,14,14]' WHERE ts='20261012T141500Z'")
+    after = addresses()
+    assert after[0] != before[0] and after[2] != before[2] and after[1] == before[1]
+    assert all(web.get(u).content == b"jpeg" for u in after)
 
 
 @pytest.mark.parametrize("secret_url", [

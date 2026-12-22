@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -107,6 +108,11 @@ def _plant_row(c, pid: str):
     return r
 
 
+def _frame_url(pid: str, f) -> str:
+    """Pictures are served as never changing, so one that is cut anew needs another address: `v` is its crop window's."""
+    return f"/plants/{pid}/frames/{f['ts']}.jpg?v={zlib.crc32((f['crop'] or '').encode()):08x}"
+
+
 def _plant_json(c, r) -> dict:
     stats = c.execute(
         """SELECT COUNT(*) n, SUM(mode='day') nd, MIN(ts) first, MAX(ts) last,
@@ -114,7 +120,7 @@ def _plant_json(c, r) -> dict:
            FROM frames WHERE plant_id=?""", (r["id"],)).fetchone()
     status = "tracking" if r["miss_streak"] < NOT_SEEN_AFTER else "not_seen"
     # The picture on the plant's card: its newest daylight frame in which it was actually found.
-    thumb = c.execute("""SELECT ts, located, mode FROM frames WHERE plant_id=? AND mode='day' AND located=1
+    thumb = c.execute("""SELECT ts, located, mode, crop FROM frames WHERE plant_id=? AND mode='day' AND located=1
                          ORDER BY ts DESC LIMIT 1""", (r["id"],)).fetchone()
     return {
         "id": r["id"],
@@ -127,7 +133,7 @@ def _plant_json(c, r) -> dict:
         "daylight_frames": stats["nd"] or 0,
         "first_frame": _iso(stats["first"]),
         "last_frame": _iso(stats["last"]),
-        "thumbnail": f"/plants/{r['id']}/frames/{thumb['ts']}.jpg" if thumb else None,
+        "thumbnail": _frame_url(r["id"], thumb) if thumb else None,
         "thumbnail_frame": {"ts": _iso(thumb["ts"]), "stamp": thumb["ts"], "located": True, "mode": thumb["mode"]}
         if thumb else None,
     }
@@ -245,7 +251,7 @@ def frames(pid: str, limit: int = Query(200, le=5000), before: str | None = None
     out = []
     for f in _frames(c, r["id"], daylight, before=before, limit=limit, desc=True):
         out.append({"ts": _iso(f["ts"]), "stamp": f["ts"], "located": bool(f["located"]), "mode": f["mode"],
-                    "url": f"/plants/{r['id']}/frames/{f['ts']}.jpg"})
+                    "url": _frame_url(r["id"], f)})
     return out
 
 
