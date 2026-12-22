@@ -1,0 +1,193 @@
+"""A pinned plant is held at its place by the background, and only leaves it when it was really carried."""
+import datetime as dt
+import json
+
+import numpy as np
+import pytest
+from PIL import Image, ImageDraw
+
+from plantlapse import db as dbm
+from plantlapse import tick, view
+from plantlapse.config import Config
+from plantlapse.storage import crop_path, parse_stamp, raw_path, stamp
+
+SIZE = (960, 540)
+NOON = dt.datetime(2026, 7, 10, 16, tzinfo=dt.timezone.utc)
+POT, SHRUB, NEW = (300, 300, 380, 400), (700, 120, 780, 220), (560, 330, 640, 430)
+
+
+def scene(seed=1):
+    """A background with plenty of corners to line up."""
+    r = np.random.default_rng(seed)
+    img = Image.new("RGB", SIZE, (120, 120, 120))
+    d = ImageDraw.Draw(img)
+    for _ in range(900):
+        x, y, w, h = r.integers(0, SIZE[0]), r.integers(0, SIZE[1]), r.integers(6, 40), r.integers(6, 40)
+        d.rectangle((x, y, x + w, y + h), fill=tuple(int(v) for v in r.integers(60, 200, 3)))
+    return img
+
+
+def put(img, box, color):
+    """A plant: the colour is what the stand-in model recognises it by."""
+    d = ImageDraw.Draw(img)
+    d.rectangle(box, fill=color)
+    for i in range(8):
+        d.line((box[0], box[1] + 12 * i, box[2], box[1] + 6 * i), fill=tuple(int(v * 0.7) for v in color), width=3)
+    return img
+
+
+GREEN, BLUE = (20, 230, 20), (20, 20, 240)
+
+
+class Models:
+    """Finds whatever boxes the test lists; looks are the crop's mean colour, relative to grey."""
+
+    def __init__(self):
+        self.boxes = []
+
+    def detect(self, img, focus=None):
+        return [(b, 0.5, "plant") for b in self.boxes]
+
+    def embed(self, img, boxes):
+        out = []
+        for b in boxes:
+            v = np.asarray(img.crop(tuple(int(round(x)) for x in b)), dtype=np.float32).reshape(-1, 3).mean(0) - 128
+            out.append((v / (np.linalg.norm(v) + 1e-6)).astype(np.float32))
+        return out
+
+
+@pytest.fixture
+def world(tmp_path):
+    cfg = Config(stream_url="x", camera="c", snapshot_url=None, data_dir=tmp_path / "d", state_dir=tmp_path / "s",
+                 interval_min=15, api_token=None, burst=1, crop_px=96, torch_threads=1, latlon=(33.0, -84.0))
+    c = dbm.connect(cfg.db_path)
+
+    class World:
+        models = Models()
+        n = 0
+
+        def store(self, when, img):
+            p = raw_path(cfg.data_dir, cfg.camera, when)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            img.save(p, quality=95)
+
+        def shoot(self, img, *boxes):
+            when = NOON + dt.timedelta(minutes=15 * self.n)
+            self.n += 1
+            self.store(when, img)
+            self.models.boxes = list(boxes)
+            return tick.process_frame(c, self.models, cfg, when, img)
+
+        def anchor(self):
+            r = c.execute("SELECT anchor_x, anchor_y FROM plants WHERE id='basil'").fetchone()
+            return tuple(r)
+
+    w = World()
+    w.cfg, w.c = cfg, c
+    before = put(put(scene(), POT, GREEN), SHRUB, GREEN)
+    for days in (1, 2, 3):
+        for q in range(12):
+            w.store(NOON - dt.timedelta(days=days) + dt.timedelta(minutes=15 * q), before)
+    c.execute("INSERT INTO plants(id, name, created_ts, anchor_x, anchor_y, size, last_box) VALUES "
+              "('basil','Basil','20260701T160000Z',340,350,160,?)", (json.dumps(POT),))
+    c.execute("INSERT INTO protos(plant_id, mode, ts, vec) VALUES ('basil','day','20260701T160000Z',?)",
+              (dbm.vec_to_blob(w.models.embed(before, [POT])[0]),))
+    tick.pin_features.cache_clear()
+    tick.cmd_pin(cfg, "basil", stamp(NOON - dt.timedelta(days=1)), ",".join(map(str, POT)))
+    return w
+
+
+def centre(b):
+    return ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+
+
+def near(a, b, px):
+    return abs(a[0] - b[0]) <= px and abs(a[1] - b[1]) <= px
+
+
+def test_a_nudged_camera_is_followed_and_another_view_is_not():
+    a = scene()
+    b = a.rotate(1.5, translate=(23, -11), resample=Image.BICUBIC)
+    h, n = view.line_up(view.features(a), view.features(b))
+    m = np.asarray(view.move_box(h, POT))
+    t = np.deg2rad(-1.5)
+    x, y = centre(POT)[0] - SIZE[0] / 2, centre(POT)[1] - SIZE[1] / 2
+    want = (x * np.cos(t) - y * np.sin(t) + SIZE[0] / 2 + 23, x * np.sin(t) + y * np.cos(t) + SIZE[1] / 2 - 11)
+    assert n >= view.MIN_INLIERS and near(centre(m), want, 3)
+    assert view.line_up(view.features(a), view.features(scene(2)))[0] is None
+
+
+def test_a_lookalike_shrub_never_takes_a_plant_that_the_detector_misses(world):
+    img = put(put(scene(), POT, GREEN), SHRUB, GREEN)
+    for _ in range(6):  # only the shrub is found
+        world.shoot(img, SHRUB)
+    assert near(world.anchor(), centre(POT), 3)
+    r = world.c.execute("SELECT COUNT(*) n, SUM(located) l FROM frames WHERE plant_id='basil'").fetchone()
+    assert (r["n"], r["l"]) == (6, 6)
+
+
+def test_a_bin_in_front_neither_moves_the_plant_nor_enters_its_memory(world):
+    img = put(put(scene(), POT, BLUE), SHRUB, GREEN)  # the pot's spot changed, and the shrub looks like the plant
+    for _ in range(6):
+        world.shoot(img, SHRUB)
+    assert near(world.anchor(), centre(POT), 3)
+    assert world.c.execute("SELECT COUNT(*) FROM protos WHERE plant_id='basil'").fetchone()[0] == 1
+
+
+def test_a_plant_carried_across_the_porch_is_followed_after_three_sightings_and_stays_there(world):
+    img = put(put(scene(), SHRUB, GREEN), NEW, GREEN)
+    world.shoot(img, NEW, SHRUB)
+    world.shoot(img, NEW, SHRUB)
+    assert near(world.anchor(), centre(POT), 3)
+    world.shoot(img, NEW, SHRUB)
+    assert near(world.anchor(), centre(NEW), 3)
+    world.shoot(img, SHRUB)  # not even detected: held by its new pin, not the older one in the same view
+    assert near(world.anchor(), centre(NEW), 3)
+    assert world.c.execute("SELECT COUNT(*) FROM plants").fetchone()[0] == 1
+
+
+def test_a_reaimed_camera_founds_no_plants_and_says_the_known_one_is_not_seen(world):
+    img = put(scene(2), NEW, BLUE)
+    for _ in range(5):
+        world.shoot(img, NEW)
+    assert [r[0] for r in world.c.execute("SELECT id FROM plants")] == ["basil"]
+    assert world.c.execute("SELECT miss_streak FROM plants").fetchone()[0] == 5
+
+
+def test_a_new_plant_still_gets_its_own_identity(world):
+    img = put(put(put(scene(), POT, GREEN), SHRUB, GREEN), NEW, BLUE)
+    for _ in range(3):
+        world.shoot(img, POT, NEW)
+    rows = world.c.execute("SELECT name, hidden FROM plants WHERE id!='basil'").fetchall()
+    assert [tuple(r) for r in rows] == [("Plant 2", 0)]
+
+
+def test_night_keeps_the_last_daylight_place(world):
+    img = put(scene(), POT, GREEN).rotate(0, translate=(15, 0))
+    world.shoot(img)
+    day = world.anchor()
+    assert near(day, (centre(POT)[0] + 15, centre(POT)[1]), 3)
+    r = tick.process_frame(world.c, world.models, world.cfg, NOON + dt.timedelta(hours=13), Image.new("RGB", SIZE))
+    assert r["mode"] != "day" and world.anchor() == day
+
+
+def test_recut_repairs_a_stretch_that_followed_the_wrong_thing(world, monkeypatch):
+    img = put(put(scene(), POT, GREEN), SHRUB, GREEN)
+    for _ in range(3):
+        world.shoot(img)
+    ts = [r[0] for r in world.c.execute("SELECT ts FROM captures ORDER BY ts")]
+    wrong = json.dumps([660, 90, 820, 250])
+    world.c.execute("UPDATE frames SET crop=?, box=?", (wrong, json.dumps(SHRUB)))
+    world.c.execute("INSERT INTO protos(plant_id, mode, ts, vec) VALUES ('basil','day',?,?)",
+                    (ts[1], dbm.vec_to_blob(np.float32([0, 0, 1]))))
+    from plantlapse import vision
+    monkeypatch.setattr(vision, "Models", lambda threads: world.models)
+    tick.cmd_recut(world.cfg, "basil", ts[1])
+    rows = {r["ts"]: r for r in world.c.execute("SELECT * FROM frames WHERE plant_id='basil'")}
+    assert rows[ts[0]]["crop"] == wrong  # before --since: untouched
+    for t in ts[1:]:
+        assert near(centre(json.loads(rows[t]["crop"])), centre(POT), 3) and rows[t]["located"] == 1
+        got = np.asarray(Image.open(crop_path(world.cfg.data_dir, "basil", parse_stamp(t))))[48, 48]
+        assert got[1] > 150 > got[2]
+    blues = [v for (v,) in world.c.execute("SELECT vec FROM protos") if dbm.blob_to_vec(v)[2] > 0.9]
+    assert blues == []

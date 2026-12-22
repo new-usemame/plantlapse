@@ -316,7 +316,10 @@ def crop_window(pl: Plant, frame_wh: tuple[int, int], p: Params | None = None) -
 
 
 def step(plants: list[Plant], candidates: list[Candidate], dets: list[Det], mode: str,
-         frame_wh: tuple[int, int], ts: str, p: Params | None = None) -> StepResult:
+         frame_wh: tuple[int, int], ts: str, p: Params | None = None, *,
+         pinned: list[Plant] = [], found_new: bool = True) -> StepResult:
+    """`pinned` plants are placed elsewhere; here they only keep a second box on them from becoming a plant.
+    With `found_new` off (the camera was re-aimed, so everything looks new) no candidate gains a sighting."""
     p = p or Params()
     matches = assign(plants, dets, mode, frame_wh, p)
     by_id = {pl.id: pl for pl in plants}
@@ -336,7 +339,7 @@ def step(plants: list[Plant], candidates: list[Candidate], dets: list[Det], mode
             pl.miss_streak += 1
 
     promoted: list[Candidate] = []
-    if mode != "day":
+    if mode != "day" or not found_new:
         return StepResult(matches, promoted, candidates)
 
     used = {m.det for m in matches.values()}
@@ -356,7 +359,7 @@ def step(plants: list[Plant], candidates: list[Candidate], dets: list[Det], mode
         for md, sc in matched)]
     # A free detection that looks like a known plant is a second box on that plant, not a new plant.
     free = [k for k in free
-            if not any((similarity(dets[k].vec, pl.protos) or 0) >= p.duplicate_sim for pl in plants)]
+            if not any((similarity(dets[k].vec, pl.protos) or 0) >= p.duplicate_sim for pl in [*plants, *pinned])]
 
     # Continue candidates by appearance (one detection per candidate).
     taken: set[int] = set()
@@ -399,6 +402,29 @@ def step(plants: list[Plant], candidates: list[Candidate], dets: list[Det], mode
         elif cand.stale <= p.candidate_ttl:
             keep.append(cand)
     return StepResult(matches, promoted, keep)
+
+
+def hold(pl: Plant, box: Box, p: Params | None = None) -> None:
+    """Frame a pinned plant at its known box: no sightings, so no wandering and no zooming."""
+    p = p or Params()
+    pl.anchor, pl.last_box = center(box), box
+    pl.size = max(p.min_side, p.fill * longer_side(box))
+    pl.sizes, pl.displaced_streak, pl.miss_streak = [pl.size], 0, 0
+
+
+def arrival(pl: Plant, dets: list[Det], spot_sim: float | None, p: Params | None = None) -> Det | None:
+    """The detection a pinned plant was carried to, if this frame shows one: it looks like the plant, that place
+    looked different the day before, and the plant's own spot changed too. A shrub fails the second test."""
+    p = p or Params()
+    if spot_sim is None or spot_sim >= p.scenery_sim:
+        return None
+    best = None
+    for d in dets:
+        s = similarity(d.vec, pl.protos)
+        if (d.kind == "plant" and s is not None and s >= p.sim_confident and d.old_sim is not None
+                and d.old_sim < p.scenery_sim and (best is None or s > best[0])):
+            best = (s, d)
+    return best[1] if best else None
 
 
 def plant_from_candidate(pid: str, cand: Candidate, p: Params | None = None) -> Plant:

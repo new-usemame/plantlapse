@@ -16,6 +16,11 @@ NEGATIVE = ["a bush", "a shrub", "a hedge", "a tree", "a lawn"]
 QUERIES = POSITIVE + NEGATIVE
 DETECTOR = "google/owlv2-base-patch16-ensemble"
 EMBEDDER = "facebook/dinov2-small"
+# Regions per detector pass. Each known plant adds a region, and a batch holds every region's activations
+# at once, so one batch of everything outgrew a 4 GB container at 17 plants. Images in a batch don't
+# affect each other: smaller batches give the same boxes.
+DETECT_BATCH = 4
+EMBED_BATCH = 16
 
 Box = tuple[float, float, float, float]
 
@@ -85,7 +90,11 @@ class Models:
         self.em = AutoModel.from_pretrained(EMBEDDER).eval()
 
     def _run(self, img: Image.Image, regions: list[tuple[int, int, int, int]]) -> list[tuple[Box, float, float]]:
-        """All regions in one batch. Returns (box in frame coords, positive score, negative score)."""
+        """Returns (box in frame coords, positive score, negative score) over all regions, in region order."""
+        return [r for i in range(0, len(regions), DETECT_BATCH)
+                for r in self._run_batch(img, regions[i:i + DETECT_BATCH])]
+
+    def _run_batch(self, img: Image.Image, regions: list[tuple[int, int, int, int]]) -> list[tuple[Box, float, float]]:
         torch = self.torch
         crops = [img.crop(r) for r in regions]
         sides = [max(c.size) for c in crops]
@@ -169,6 +178,8 @@ class Models:
         return kept
 
     def embed(self, img: Image.Image, boxes: list[Box]) -> list[np.ndarray]:
+        if len(boxes) > EMBED_BATCH:
+            return [v for i in range(0, len(boxes), EMBED_BATCH) for v in self.embed(img, boxes[i:i + EMBED_BATCH])]
         if not boxes:
             return []
         torch = self.torch

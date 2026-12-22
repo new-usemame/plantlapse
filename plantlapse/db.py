@@ -58,6 +58,13 @@ CREATE TABLE IF NOT EXISTS frames (
     PRIMARY KEY (plant_id, ts)
 );
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+-- Where a known plant stands: its box in the raw frame `ts`. One row per place or camera view.
+CREATE TABLE IF NOT EXISTS pins (
+    plant_id TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    box TEXT NOT NULL,
+    PRIMARY KEY (plant_id, ts)
+);
 """
 
 

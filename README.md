@@ -15,7 +15,7 @@ each timelapse follows its own plant.
 
 - **Finding plants:** [OWLv2](https://huggingface.co/google/owlv2-base-patch16-ensemble), open-vocabulary
   detection. Queries are "a potted plant", "a plant in a pot", and so on, with negatives ("a bush", "a hedge",
-  "a lawn") so garden shrubs don't count. It runs on tiles plus a close-up around each known plant, in one batch.
+  "a lawn") so garden shrubs don't count. It runs on tiles plus a close-up around each known plant, four at a time.
 - **Telling them apart:** [DINOv2](https://huggingface.co/facebook/dinov2-small) appearance embeddings, matched
   to known plants with a Hungarian assignment over appearance, position and size.
 - **New plants:** something that scores as a plant three captures in a row gets its own identity.
@@ -26,6 +26,9 @@ each timelapse follows its own plant.
 - **Steady framing:** each plant's crop size follows the upper quartile of its last two days of boxes and eases
   by at most 1% per capture, so a detector that boxes only the pot every late afternoon, or a box that reaches
   into the hedge, can't zoom the timelapse. Moving the plant resets it.
+- **Pins:** in a garden full of green, matching by looks can slowly drift onto a shrub. Pin a plant (see Tools) and it is
+  held at its place by lining up the background of each frame, to within a couple of pixels, even while something
+  stands in front of it. If you carry it somewhere else in view, it is followed there and pinned again by itself.
 - **Night:** day and night come from the sun's elevation at your location, not the picture. A camera under a
   porch light shoots in colour all night, and lamplight changes how plants look. At night, frames are saved at
   each plant's last daylight framing and identities never change.
@@ -40,7 +43,7 @@ docker compose up -d --build
 curl -s localhost:5056/health
 ```
 
-It runs on CPU. One daylight capture takes about 15–25 s on 4 cores. Night captures skip the models.
+It runs on CPU. One daylight capture takes 2 to 3 minutes on 4 cores. Night captures skip the models.
 Compose caps it at 4 cores and 4 GB.
 
 | Variable | Default | |
@@ -78,6 +81,9 @@ Storage is about 25 MB a day of raw frames plus about 10 MB a day per plant.
 - `python -m plantlapse.backfill --recordings <dir> --camera <name> --out <frames dir>` fills past slots
   from [Frigate](https://frigate.video) recordings, if you have them.
 - `python -m plantlapse.tick reframe` re-cuts every plant's crops under the current framing rules, keeping identities.
+- `python -m plantlapse.tick pin <plant id> <stamp> <x0,y0,x1,y1>` says where a plant stands in one stored frame. Pin it
+  again after you re-aim the camera: until then it reads "not seen", and no new plants are founded from the new view.
+- `python -m plantlapse.tick recut <plant id> --since <stamp>` re-cuts a pinned plant's stored close-ups from there on.
 - `python -m plantlapse.sheet <out dir>` writes a contact sheet per plant, to check identities by eye.
 
 ## License
