@@ -29,6 +29,7 @@ class Config:
     crop_px: int
     torch_threads: int
     latlon: tuple[float, float] | None = None  # decides day/night by the sun; deploy env only
+    look_min: int = 60  # minutes between daylight pictures the models read, once every shown plant is pinned
 
     @property
     def db_path(self) -> Path:
@@ -48,6 +49,7 @@ def load() -> Config:
         crop_px=int(_env("PLANTLAPSE_CROP_PX", "768") or 768),
         torch_threads=int(_env("PLANTLAPSE_TORCH_THREADS", "4") or 4),
         latlon=_latlon(_env("PLANTLAPSE_LATLON")),
+        look_min=int(_env("PLANTLAPSE_LOOK_MIN", "60") or 60),
     )
 
 

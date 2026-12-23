@@ -210,6 +210,22 @@ def place(cfg: config_mod.Config, pins: list[tuple[str, Box]], ts: str, now: vie
     return None
 
 
+def look_due(c, cfg: config_mod.Config, ts_dt: dt.datetime, plants: list[Plant], pins: dict) -> bool:
+    """Whether the models read this daylight picture. Pinned plants are placed by the background alone, so for them the
+    detector only notices what changed: a plant that was carried, or a new one. Once every plant that is shown has a pin,
+    one picture in look_min minutes is enough, and every picture while something is being followed."""
+    hidden = {r[0] for r in c.execute("SELECT id FROM plants WHERE hidden=1")}
+    if not any(pl.id in pins for pl in plants) or any(pl.id not in pins and pl.id not in hidden for pl in plants):
+        return True
+    meta = {r["k"]: r["v"] for r in c.execute("SELECT k, v FROM meta")}
+    if any(json.loads(meta.get(f"moving:{pl.id}", "[null, 0]"))[1] for pl in plants):
+        return True  # one has been seen in a new place
+    if c.execute("SELECT 1 FROM candidates WHERE stale=0").fetchone():
+        return True  # something that may be a new plant was there at the last look
+    last = meta.get("last_look")
+    return last is None or not dt.timedelta(0) < ts_dt - parse_stamp(last) < dt.timedelta(minutes=cfg.look_min)
+
+
 def save_crop(cfg: config_mod.Config, pl: Plant, ts_dt: dt.datetime, img: Image.Image) -> tuple[int, int, int, int]:
     win = crop_window(pl, img.size)
     out = crop_path(cfg.data_dir, pl.id, ts_dt)
@@ -232,11 +248,12 @@ def process_frame(c, models, cfg: config_mod.Config, ts_dt: dt.datetime, img: Im
     focus = [pl.last_box for pl in plants if pl.last_box]
     # Night frames are framed at each plant's last daylight position without running the
     # models: identity is only ever decided in daylight, so detection at night buys nothing.
-    found = models.detect(img, focus=focus) if mode == "day" else []
+    pins = load_pins(c)
+    look = mode == "day" and look_due(c, cfg, ts_dt, plants, pins)
+    found = models.detect(img, focus=focus) if look else []
     vecs = models.embed(img, [b for b, _, _ in found])
     dets = [Det(b, s, v, kind) for (b, s, kind), v in zip(found, vecs)]
     plant_dets = [d for d in dets if d.kind == "plant"]
-    pins = load_pins(c)
     pinned = [pl for pl in plants if pl.id in pins]
     here: dict[str, Box] = {}  # pinned plants whose place this frame shows
     spot: dict[str, tuple[np.ndarray, float | None]] = {}  # their look now, and its likeness to the days before
@@ -245,6 +262,13 @@ def process_frame(c, models, cfg: config_mod.Config, ts_dt: dt.datetime, img: Im
     if mode == "day":
         now = view.features(img)
         here = {pl.id: b for pl in pinned if (b := place(cfg, pins[pl.id], ts, now))}
+    if mode == "day" and not look:
+        for pl in pinned:
+            if pl.id in here:
+                hold(pl, here[pl.id])
+            else:
+                pl.miss_streak += 1
+    if look:
         spots = list(here.items())
         spot = {pid: (v, None) for (pid, _), v in zip(spots, models.embed(img, [b for _, b in spots]))}
         olds = days_before(cfg, ts_dt) if plant_dets or here else []
@@ -288,7 +312,8 @@ def process_frame(c, models, cfg: config_mod.Config, ts_dt: dt.datetime, img: Im
         dets_left = dets
     cands = load_candidates(c)
 
-    res = step([pl for pl in plants if pl.id not in pins], cands, dets_left, mode, (W, H), ts,
+    # Without a look nothing was searched for, so nothing counts as missed: the rest is held, as at night.
+    res = step([pl for pl in plants if pl.id not in pins], cands, dets_left, mode if look else "held", (W, H), ts,
                pinned=pinned, found_new=same_view)
 
     c.execute("BEGIN")
@@ -297,6 +322,8 @@ def process_frame(c, models, cfg: config_mod.Config, ts_dt: dt.datetime, img: Im
             c.execute("INSERT OR REPLACE INTO pins(plant_id, ts, box) VALUES (?,?,?)", (pid, ts, dbm.j(list(box))))
         for pl in plants:
             save_plant(c, pl, ts, pl.id in res.matches or pl.id in here)
+        if look:
+            c.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('last_look', ?)", (ts,))
         c.execute("DELETE FROM candidates")
         for cd in res.candidates:
             c.execute("INSERT INTO candidates(box, vec, hits, first_ts, last_ts, stale, boxes, old_sims) "
@@ -332,12 +359,13 @@ def process_frame(c, models, cfg: config_mod.Config, ts_dt: dt.datetime, img: Im
                  m.sim if m is not None else spot[pl.id][1] if pl.id in spot else None))
         c.execute(
             "INSERT OR REPLACE INTO captures(ts, camera, mode, sharpness, dets, processed) VALUES (?,?,?,?,?,1)",
-            (ts, cfg.camera, mode, sharp, dbm.j([[list(d.box), round(d.score, 3), d.kind] for d in dets])))
+            (ts, cfg.camera, mode, sharp,
+             dbm.j([[list(d.box), round(d.score, 3), d.kind] for d in dets]) if look else None))
         c.execute("COMMIT")
     except Exception:
         c.execute("ROLLBACK")
         raise
-    return {"ts": ts, "mode": mode, "dets": len(dets), "plants": len(plants),
+    return {"ts": ts, "mode": mode, "looked": look, "dets": len(dets), "plants": len(plants),
             "located": sum(1 for pl in plants if pl.id in res.matches or pl.id in here)}
 
 

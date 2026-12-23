@@ -1,4 +1,5 @@
 """A pinned plant is held at its place by the background, and only leaves it when it was really carried."""
+import dataclasses
 import datetime as dt
 import json
 
@@ -43,9 +44,10 @@ class Models:
     """Finds whatever boxes the test lists; looks are the crop's mean colour, relative to grey."""
 
     def __init__(self):
-        self.boxes = []
+        self.boxes, self.looks = [], 0
 
     def detect(self, img, focus=None):
+        self.looks += 1
         return [(b, 0.5, "plant") for b in self.boxes]
 
     def embed(self, img, boxes):
@@ -59,7 +61,7 @@ class Models:
 @pytest.fixture
 def world(tmp_path):
     cfg = Config(stream_url="x", camera="c", snapshot_url=None, data_dir=tmp_path / "d", state_dir=tmp_path / "s",
-                 interval_min=15, api_token=None, burst=1, crop_px=96, torch_threads=1, latlon=(33.0, -84.0))
+                 interval_min=15, api_token=None, burst=1, crop_px=96, torch_threads=1, latlon=(40.0, -90.0), look_min=0)  # 0: every picture is read
     c = dbm.connect(cfg.db_path)
 
     class World:
@@ -76,7 +78,7 @@ def world(tmp_path):
             self.n += 1
             self.store(when, img)
             self.models.boxes = list(boxes)
-            return tick.process_frame(c, self.models, cfg, when, img)
+            return tick.process_frame(c, self.models, self.cfg, when, img)
 
         def anchor(self):
             r = c.execute("SELECT anchor_x, anchor_y FROM plants WHERE id='basil'").fetchone()
@@ -191,3 +193,82 @@ def test_recut_repairs_a_stretch_that_followed_the_wrong_thing(world, monkeypatc
         assert got[1] > 150 > got[2]
     blues = [v for (v,) in world.c.execute("SELECT vec FROM protos") if dbm.blob_to_vec(v)[2] > 0.9]
     assert blues == []
+
+
+@pytest.fixture
+def hourly(world):
+    world.cfg = dataclasses.replace(world.cfg, look_min=60)
+    return world
+
+
+def looked(w):
+    return [r["dets"] is not None for r in w.c.execute("SELECT dets FROM captures ORDER BY ts")]
+
+
+def test_with_every_plant_pinned_the_models_read_one_picture_an_hour_and_every_picture_is_still_framed(hourly):
+    img = put(put(scene(), POT, GREEN), SHRUB, GREEN)
+    nudged = img.rotate(0, translate=(15, 0))
+    for i in range(8):
+        hourly.shoot(nudged if i >= 6 else img, SHRUB)
+        x = centre(POT)[0] + (15 if i >= 6 else 0)  # the camera is nudged between two looks
+        assert near(hourly.anchor(), (x, centre(POT)[1]), 3)
+    assert looked(hourly) == [True, False, False, False] * 2 and hourly.models.looks == 2
+    rows = hourly.c.execute("SELECT ts, located, mode FROM frames WHERE plant_id='basil'").fetchall()
+    assert [(r["located"], r["mode"]) for r in rows] == [(1, "day")] * 8
+    assert all(crop_path(hourly.cfg.data_dir, "basil", parse_stamp(r["ts"])).exists() for r in rows)
+
+
+def test_a_carried_plant_is_followed_picture_by_picture_once_a_look_finds_it(hourly):
+    hourly.shoot(put(put(scene(), POT, GREEN), SHRUB, GREEN), POT, SHRUB)
+    img = put(put(scene(), SHRUB, GREEN), NEW, GREEN)
+    for _ in range(6):
+        hourly.shoot(img, NEW, SHRUB)
+    assert looked(hourly) == [True, False, False, False, True, True, True]
+    assert near(hourly.anchor(), centre(NEW), 3)
+    hourly.shoot(img, NEW, SHRUB)  # it has arrived: back to one look an hour
+    assert looked(hourly)[-1] is False and near(hourly.anchor(), centre(NEW), 3)
+
+
+def test_a_new_plant_is_followed_until_it_is_one_and_then_read_in_every_picture_until_it_is_pinned(hourly):
+    hourly.shoot(put(put(scene(), POT, GREEN), SHRUB, GREEN), POT)
+    img = put(put(put(scene(), POT, GREEN), SHRUB, GREEN), NEW, BLUE)
+    for _ in range(8):
+        hourly.shoot(img, POT, NEW)
+    assert looked(hourly) == [True, False, False, False, True, True, True, True, True]
+    new = hourly.c.execute("SELECT id, hidden, created_ts FROM plants WHERE id!='basil'").fetchone()
+    assert (new["hidden"], new["created_ts"]) == (0, stamp(NOON + dt.timedelta(minutes=90)))
+    tick.cmd_pin(hourly.cfg, new["id"], stamp(NOON + dt.timedelta(minutes=120)), ",".join(map(str, NEW)))
+    hourly.shoot(img, POT, NEW)
+    assert looked(hourly)[-1] is False
+
+
+def test_a_hidden_bit_of_garden_costs_no_looks_and_is_not_missed_between_them(hourly):
+    hourly.c.execute("INSERT INTO plants(id, name, created_ts, hidden, anchor_x, anchor_y, size, last_box, miss_streak) "
+                     "VALUES ('shrub','Was already there 2','20260701T160000Z',1,740,170,160,?,0)", (json.dumps(SHRUB),))
+    img = put(put(scene(), POT, GREEN), SHRUB, GREEN)
+    for _ in range(4):
+        hourly.shoot(img)  # the one look doesn't find it
+    assert looked(hourly) == [True, False, False, False]
+    assert hourly.c.execute("SELECT miss_streak FROM plants WHERE id='shrub'").fetchone()[0] == 1
+
+
+def test_between_looks_a_reaimed_camera_still_counts_as_not_seeing_the_plant(hourly):
+    for _ in range(4):
+        hourly.shoot(put(scene(2), NEW, BLUE), NEW)
+    assert looked(hourly) == [True, False, False, False]
+    assert hourly.c.execute("SELECT miss_streak FROM plants").fetchone()[0] == 4
+
+
+def test_a_picture_from_before_the_last_look_is_read(hourly):
+    img = put(put(scene(), POT, GREEN), SHRUB, GREEN)
+    hourly.n = 8
+    hourly.shoot(img, POT)
+    hourly.n = 7
+    hourly.shoot(img, POT)
+    assert looked(hourly) == [True, True]
+
+
+def test_the_models_load_only_when_a_picture_is_read():
+    from plantlapse.vision import Models as Real
+    m = Real(2)
+    assert m.torch is None and m.embed(None, []) == [] and m.torch is None

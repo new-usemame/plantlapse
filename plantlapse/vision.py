@@ -78,11 +78,18 @@ def _inside(small: Box, big: Box) -> float:
 
 
 class Models:
+    """Loaded on first use: most pictures never need them, and loading alone takes seconds of processor time."""
+
     def __init__(self, threads: int = 4) -> None:
+        self.threads, self.torch = threads, None
+
+    def _load(self) -> None:
+        if self.torch is not None:
+            return
         import torch
         from transformers import AutoImageProcessor, AutoModel, Owlv2ForObjectDetection, Owlv2Processor
 
-        torch.set_num_threads(threads)
+        torch.set_num_threads(self.threads)
         self.torch = torch
         self.op = Owlv2Processor.from_pretrained(DETECTOR)
         self.om = Owlv2ForObjectDetection.from_pretrained(DETECTOR).eval()
@@ -95,6 +102,7 @@ class Models:
                 for r in self._run_batch(img, regions[i:i + DETECT_BATCH])]
 
     def _run_batch(self, img: Image.Image, regions: list[tuple[int, int, int, int]]) -> list[tuple[Box, float, float]]:
+        self._load()
         torch = self.torch
         crops = [img.crop(r) for r in regions]
         sides = [max(c.size) for c in crops]
@@ -182,6 +190,7 @@ class Models:
             return [v for i in range(0, len(boxes), EMBED_BATCH) for v in self.embed(img, boxes[i:i + EMBED_BATCH])]
         if not boxes:
             return []
+        self._load()
         torch = self.torch
         crops = [img.crop(tuple(int(round(v)) for v in b)) for b in boxes]
         with torch.no_grad():
