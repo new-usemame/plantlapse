@@ -6,6 +6,7 @@
 #   PLANTLAPSE_HF_CACHE    host directory caching model weights
 #   PLANTLAPSE_LATLON      "lat,lon" of the camera; day/night is decided by the sun (optional)
 #   PLANTLAPSE_SNAPSHOT_URL the camera's own JPEG snapshot, tried before the stream (optional)
+#   PLANTLAPSE_LOOK_MIN    minutes between daylight captures the models read once every shown plant is pinned (optional)
 services:
   plantlapse:
     build: .
@@ -22,6 +23,7 @@ services:
       PLANTLAPSE_LATLON: ${PLANTLAPSE_LATLON:-}
       PLANTLAPSE_SNAPSHOT_URL: ${PLANTLAPSE_SNAPSHOT_URL:-}
       PLANTLAPSE_TORCH_THREADS: "4"
+      PLANTLAPSE_LOOK_MIN: ${PLANTLAPSE_LOOK_MIN:-60}
     volumes:
       - ${PLANTLAPSE_FRAMES:?}:/data
       - ${PLANTLAPSE_STATE:?}:/state

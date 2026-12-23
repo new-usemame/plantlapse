@@ -43,7 +43,9 @@ docker compose up -d --build
 curl -s localhost:5056/health
 ```
 
-It runs on CPU. One daylight capture takes 2 to 3 minutes on 4 cores. Night captures skip the models.
+It runs on CPU. A daylight capture that the models read takes 2 to 3 minutes on 4 cores, longer with many plants. Night
+captures skip the models. Once every plant you haven't hidden is pinned (see Tools), the models read one daylight capture an
+hour, and the ones between take a few seconds. A carried or new plant is then picked up within about an hour and a half.
 Compose caps it at 4 cores and 4 GB.
 
 | Variable | Default | |
@@ -54,6 +56,7 @@ Compose caps it at 4 cores and 4 GB.
 | `PLANTLAPSE_CAMERA` | `cam` | name used in storage paths |
 | `PLANTLAPSE_LATLON` | — | `"lat,lon"` of the camera. Without it, night is guessed from colour saturation |
 | `PLANTLAPSE_INTERVAL_MIN` | `15` | minutes between captures |
+| `PLANTLAPSE_LOOK_MIN` | `60` | minutes between daylight captures the models read once every shown plant is pinned. `0` reads all |
 | `PLANTLAPSE_BURST` | `3` | keyframes grabbed per capture. The sharpest one is kept (wind blurs leaves) |
 | `PLANTLAPSE_CROP_PX` | `768` | side of each plant's saved close-up |
 | `PLANTLAPSE_TORCH_THREADS` | `4` | CPU threads for the models |
